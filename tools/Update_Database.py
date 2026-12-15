@@ -494,6 +494,104 @@ def embed_art(filepath: str, ext: str, directory: str) -> bool:
     return False
 
 
+# ── ID3 text encoding fix ─────────────────────────────────────────────────────
+#
+# HiBy OS decodes ID3 text frames stored as ISO-8859-1 (encoding 0) — and
+# ID3v1 tags — with its GB18030 (Chinese) code page. The library browser uses
+# the database, so names look right there, but the Now Playing page reads the
+# tags straight from the file: "Für" turns into "F" + a CJK character, because
+# the umlaut byte (0xFC) and the following "r" form one GB18030 character.
+# Rewriting those frames as UTF-16 (encoding 1, valid in ID3v2.3 and v2.4)
+# makes the player show them correctly.
+
+_ID3_TAGGED_EXT = {".mp3", ".mp2", ".wav", ".aif", ".dsf"}
+_id3_fix_failures: list = []
+
+
+def _is_probably_gbk(raw: bytes) -> bool:
+    """True if raw bytes look like genuine GBK/GB18030 Chinese text."""
+    i, n = 0, len(raw)
+    while i < n:
+        if raw[i] < 0x80:
+            i += 1
+        elif i + 1 < n and raw[i + 1] >= 0x80:
+            i += 2          # two high bytes in a row, like GB2312 hanzi
+        else:
+            return False    # lone high byte next to ASCII: a Latin accent
+    try:
+        raw.decode("gb18030")
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
+def _redecode_latin1(text: str) -> str:
+    """mutagen decodes encoding-0 frames as Latin-1; undo that and guess
+    the real encoding of the bytes."""
+    try:
+        raw = text.encode("latin-1")
+    except UnicodeEncodeError:
+        return text
+    if all(b < 0x80 for b in raw):
+        return text
+    try:
+        return raw.decode("utf-8")      # UTF-8 mislabelled as Latin-1
+    except UnicodeDecodeError:
+        pass
+    if _is_probably_gbk(raw):
+        return raw.decode("gb18030")
+    try:
+        return raw.decode("cp1252")     # Windows Western, superset of Latin-1
+    except UnicodeDecodeError:
+        return text
+
+
+def fix_id3_encoding(filepath: str) -> bool:
+    """Re-encode non-ASCII Latin-1 ID3 text frames as UTF-16.
+    Returns True if the file was changed."""
+    try:
+        from mutagen.id3 import ID3, Encoding
+        from mutagen.id3 import error as ID3Error
+        try:
+            tags = ID3(filepath)
+        except ID3Error:
+            return False                # no ID3 tag at all
+        changed = False
+        for frame in tags.values():
+            if getattr(frame, "encoding", None) != Encoding.LATIN1:
+                continue
+            text = getattr(frame, "text", None)
+            desc = getattr(frame, "desc", None)
+            values = []
+            if isinstance(text, list):
+                values += [t for t in text if isinstance(t, str)]
+            elif isinstance(text, str):
+                values.append(text)
+            if isinstance(desc, str):
+                values.append(desc)
+            if all(v.isascii() for v in values):
+                continue
+            if isinstance(text, list):
+                frame.text = [_redecode_latin1(t) if isinstance(t, str) else t
+                              for t in text]
+            elif isinstance(text, str):
+                frame.text = _redecode_latin1(text)
+            if isinstance(desc, str):
+                frame.desc = _redecode_latin1(desc)
+            frame.encoding = Encoding.UTF16
+            changed = True
+        if changed:
+            # v1=0 drops an ID3v1 tag, which can only hold Latin-1/GBK bytes
+            # and would otherwise keep showing garbled text. ID3v2.3 files
+            # stay at v2.3 for the widest compatibility.
+            v2 = 4 if tags.version >= (2, 4, 0) else 3
+            tags.save(filepath, v1=0, v2_version=v2)
+        return changed
+    except Exception as e:
+        _id3_fix_failures.append((filepath, str(e)))
+        return False
+
+
 _cover_resize_cache: set = set()
 _cover_resize_count: int = 0
 _cover_resize_failures: list = []
@@ -848,10 +946,12 @@ def scan(sd: str):
 
 # ── Database rebuild ──────────────────────────────────────────────────────────
 
-def rebuild_db(sd: str, embed_art_enabled: bool = True, resize_covers_enabled: bool = False):
+def rebuild_db(sd: str, embed_art_enabled: bool = True, resize_covers_enabled: bool = False,
+               fix_encoding_enabled: bool = True):
     _cover_cache.clear()
     _art_embed_cache.clear()
     _art_embed_failures.clear()
+    _id3_fix_failures.clear()
 
     conn = sqlite3.connect(os.path.join(sd, DB_NAME))
     conn.text_factory = str
@@ -892,6 +992,22 @@ def rebuild_db(sd: str, embed_art_enabled: bool = True, resize_covers_enabled: b
                 print()
         else:
             print(yellow("  Pillow not installed — skipping art embed. Run: pip install Pillow"))
+
+    # ── ID3 text encoding fix pass ────────────────────────────────────────────
+    tags_fixed = 0
+    if fix_encoding_enabled:
+        t_fix = time.time()
+        print("Converting Latin-1 ID3 tags to Unicode...")
+        for file in audio:
+            if os.path.splitext(file)[1].lower() in _ID3_TAGGED_EXT:
+                if fix_id3_encoding(file):
+                    tags_fixed += 1
+        print(f"  Tags converted in {tags_fixed} files  [{time.time()-t_fix:.1f}s]")
+        if _id3_fix_failures:
+            print(yellow(f"\n  WARNING: Tag conversion failed for {len(_id3_fix_failures)} file(s):"))
+            for path, err in _id3_fix_failures:
+                print(yellow(f"    {path}: {err}"))
+            print()
 
     t1 = time.time()
     print("Reading tags...")
@@ -1124,6 +1240,8 @@ def rebuild_db(sd: str, embed_art_enabled: bool = True, resize_covers_enabled: b
         print(green(f"  Art embedded:  {art_embedded} files"))
     if resize_covers_enabled and _PIL_AVAILABLE:
         print(green(f"  Covers resized: {_cover_resize_count} files"))
+    if fix_encoding_enabled:
+        print(green(f"  Tags converted: {tags_fixed} files"))
     print(green("=" * 50))
 
 
@@ -1153,7 +1271,12 @@ def main():
         print(yellow("Note: Pillow not installed — album art embedding/resizing disabled."))
         print(yellow("      Run: pip install Pillow"))
 
-    rebuild_db(sd, embed_art_enabled=embed, resize_covers_enabled=resize)
+    ans3 = input("Convert Latin-1 ID3 tags to Unicode (fixes umlauts/accents shown as\n"
+                 "Chinese characters on the Now Playing page)? [Y/n]: ").strip().lower()
+    fix_enc = ans3 not in ("n", "no")
+
+    rebuild_db(sd, embed_art_enabled=embed, resize_covers_enabled=resize,
+               fix_encoding_enabled=fix_enc)
 
 
 if __name__ == "__main__":

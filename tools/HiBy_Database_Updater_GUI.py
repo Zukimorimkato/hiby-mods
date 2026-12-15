@@ -429,6 +429,104 @@ def embed_art(filepath: str, ext: str, directory: str) -> bool:
     return False
 
 
+# ── ID3 text encoding fix ─────────────────────────────────────────────────────
+#
+# HiBy OS decodes ID3 text frames stored as ISO-8859-1 (encoding 0) — and
+# ID3v1 tags — with its GB18030 (Chinese) code page. The library browser uses
+# the database, so names look right there, but the Now Playing page reads the
+# tags straight from the file: "Für" turns into "F" + a CJK character, because
+# the umlaut byte (0xFC) and the following "r" form one GB18030 character.
+# Rewriting those frames as UTF-16 (encoding 1, valid in ID3v2.3 and v2.4)
+# makes the player show them correctly.
+
+_ID3_TAGGED_EXT = {".mp3", ".mp2", ".wav", ".aif", ".dsf"}
+_id3_fix_failures: list = []
+
+
+def _is_probably_gbk(raw: bytes) -> bool:
+    """True if raw bytes look like genuine GBK/GB18030 Chinese text."""
+    i, n = 0, len(raw)
+    while i < n:
+        if raw[i] < 0x80:
+            i += 1
+        elif i + 1 < n and raw[i + 1] >= 0x80:
+            i += 2          # two high bytes in a row, like GB2312 hanzi
+        else:
+            return False    # lone high byte next to ASCII: a Latin accent
+    try:
+        raw.decode("gb18030")
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
+def _redecode_latin1(text: str) -> str:
+    """mutagen decodes encoding-0 frames as Latin-1; undo that and guess
+    the real encoding of the bytes."""
+    try:
+        raw = text.encode("latin-1")
+    except UnicodeEncodeError:
+        return text
+    if all(b < 0x80 for b in raw):
+        return text
+    try:
+        return raw.decode("utf-8")      # UTF-8 mislabelled as Latin-1
+    except UnicodeDecodeError:
+        pass
+    if _is_probably_gbk(raw):
+        return raw.decode("gb18030")
+    try:
+        return raw.decode("cp1252")     # Windows Western, superset of Latin-1
+    except UnicodeDecodeError:
+        return text
+
+
+def fix_id3_encoding(filepath: str) -> bool:
+    """Re-encode non-ASCII Latin-1 ID3 text frames as UTF-16.
+    Returns True if the file was changed."""
+    try:
+        from mutagen.id3 import ID3, Encoding
+        from mutagen.id3 import error as ID3Error
+        try:
+            tags = ID3(filepath)
+        except ID3Error:
+            return False                # no ID3 tag at all
+        changed = False
+        for frame in tags.values():
+            if getattr(frame, "encoding", None) != Encoding.LATIN1:
+                continue
+            text = getattr(frame, "text", None)
+            desc = getattr(frame, "desc", None)
+            values = []
+            if isinstance(text, list):
+                values += [t for t in text if isinstance(t, str)]
+            elif isinstance(text, str):
+                values.append(text)
+            if isinstance(desc, str):
+                values.append(desc)
+            if all(v.isascii() for v in values):
+                continue
+            if isinstance(text, list):
+                frame.text = [_redecode_latin1(t) if isinstance(t, str) else t
+                              for t in text]
+            elif isinstance(text, str):
+                frame.text = _redecode_latin1(text)
+            if isinstance(desc, str):
+                frame.desc = _redecode_latin1(desc)
+            frame.encoding = Encoding.UTF16
+            changed = True
+        if changed:
+            # v1=0 drops an ID3v1 tag, which can only hold Latin-1/GBK bytes
+            # and would otherwise keep showing garbled text. ID3v2.3 files
+            # stay at v2.3 for the widest compatibility.
+            v2 = 4 if tags.version >= (2, 4, 0) else 3
+            tags.save(filepath, v1=0, v2_version=v2)
+        return changed
+    except Exception as e:
+        _id3_fix_failures.append((filepath, str(e)))
+        return False
+
+
 _cover_resize_cache: set = set()
 _cover_resize_count: int = 0
 _cover_resize_failures: list = []
@@ -684,10 +782,12 @@ def scan_files(sd):
 
 # ── Database rebuild (with progress callback) ─────────────────────────────────
 
-def rebuild_db(sd, embed_art_enabled=True, resize_covers_enabled=False, on_progress=None, on_status=None):
+def rebuild_db(sd, embed_art_enabled=True, resize_covers_enabled=False, on_progress=None, on_status=None,
+               fix_encoding_enabled=True):
     _cover_cache.clear()
     _art_embed_cache.clear()
     _art_embed_failures.clear()
+    _id3_fix_failures.clear()
     _tag_failures.clear()
 
     conn = sqlite3.connect(os.path.join(sd, DB_NAME))
@@ -718,6 +818,16 @@ def rebuild_db(sd, embed_art_enabled=True, resize_covers_enabled=False, on_progr
                 if embed_art(file, ext, os.path.dirname(file)):
                     art_embedded += 1
         if on_status: on_status(f"Art embedded in {art_embedded} files")
+
+    # ── ID3 text encoding fix pass ────────────────────────────────────────────
+    tags_fixed = 0
+    if fix_encoding_enabled:
+        if on_status: on_status("Converting Latin-1 ID3 tags to Unicode...")
+        for file in audio:
+            if os.path.splitext(file)[1].lower() in _ID3_TAGGED_EXT:
+                if fix_id3_encoding(file):
+                    tags_fixed += 1
+        if on_status: on_status(f"Tags converted in {tags_fixed} files")
 
     if on_status: on_status("Reading tags...")
     artists_count, albums_count, genres_count, albart_count = {}, {}, {}, {}
@@ -845,6 +955,8 @@ def rebuild_db(sd, embed_art_enabled=True, resize_covers_enabled=False, on_progr
         "tag_failures": list(_tag_failures),
         "covers_resized": _cover_resize_count,
         "cover_resize_failures": len(_cover_resize_failures),
+        "tags_fixed": tags_fixed,
+        "tag_fix_failures": len(_id3_fix_failures),
     }
 
 
@@ -854,7 +966,7 @@ class App(ctk.CTk):
     def __init__(self):
         super().__init__()
         self.title("HiBy Database Updater")
-        self.geometry("540x580")
+        self.geometry("540x610")
         self.resizable(False, False)
 
         pad = ctk.CTkFrame(self, fg_color="transparent")
@@ -910,6 +1022,16 @@ class App(ctk.CTk):
             state="normal" if _PIL_AVAILABLE else "disabled",
         )
         self._resize_checkbox.pack(anchor="w", pady=(4, 0))
+
+        # ID3 encoding fix checkbox (does not need Pillow)
+        self._fix_enc_var = ctk.BooleanVar(value=True)
+        self._fix_enc_checkbox = ctk.CTkCheckBox(
+            art_frame,
+            text="Fix umlauts/accents shown as Chinese on Now Playing",
+            variable=self._fix_enc_var,
+            font=ctk.CTkFont(size=13),
+        )
+        self._fix_enc_checkbox.pack(anchor="w", pady=(4, 0))
 
         if not _PIL_AVAILABLE:
             ctk.CTkLabel(art_frame,
@@ -987,6 +1109,7 @@ class App(ctk.CTk):
         self._combo.configure(state="disabled")
         self._art_checkbox.configure(state="disabled")
         self._resize_checkbox.configure(state="disabled")
+        self._fix_enc_checkbox.configure(state="disabled")
         self._progress.set(0)
         self._result_box.configure(state="normal")
         self._result_box.delete("0.0", "end")
@@ -994,14 +1117,16 @@ class App(ctk.CTk):
 
         embed = self._embed_art_var.get() and _PIL_AVAILABLE
         resize = self._resize_covers_var.get() and _PIL_AVAILABLE
-        thread = threading.Thread(target=self._worker, args=(sd_path, embed, resize), daemon=True)
+        fix_enc = self._fix_enc_var.get()
+        thread = threading.Thread(target=self._worker, args=(sd_path, embed, resize, fix_enc), daemon=True)
         thread.start()
 
-    def _worker(self, sd_path, embed_art_enabled, resize_covers_enabled):
+    def _worker(self, sd_path, embed_art_enabled, resize_covers_enabled, fix_encoding_enabled):
         try:
             result = rebuild_db(sd_path,
                                 embed_art_enabled=embed_art_enabled,
                                 resize_covers_enabled=resize_covers_enabled,
+                                fix_encoding_enabled=fix_encoding_enabled,
                                 on_progress=self._on_progress,
                                 on_status=self._on_status)
             self.after(0, self._on_done, result)
@@ -1040,6 +1165,10 @@ class App(ctk.CTk):
             text += f"\n  Covers resized: {result['covers_resized']} files\n"
         if result["cover_resize_failures"] > 0:
             text += f"  ⚠ Resize errors: {result['cover_resize_failures']} files\n"
+        if result["tags_fixed"] > 0:
+            text += f"\n  Tags converted: {result['tags_fixed']} files\n"
+        if result["tag_fix_failures"] > 0:
+            text += f"  ⚠ Tag conv. errors: {result['tag_fix_failures']} files\n"
         if result["tag_failures"]:
             text += f"\n  ⚠ {len(result['tag_failures'])} file(s) could not be read\n"
 
@@ -1052,6 +1181,7 @@ class App(ctk.CTk):
         self._combo.configure(state="readonly")
         self._art_checkbox.configure(state="normal" if _PIL_AVAILABLE else "disabled")
         self._resize_checkbox.configure(state="normal" if _PIL_AVAILABLE else "disabled")
+        self._fix_enc_checkbox.configure(state="normal")
 
     def _on_error(self, msg):
         self._progress.set(0)
@@ -1064,6 +1194,7 @@ class App(ctk.CTk):
         self._combo.configure(state="readonly")
         self._art_checkbox.configure(state="normal" if _PIL_AVAILABLE else "disabled")
         self._resize_checkbox.configure(state="normal" if _PIL_AVAILABLE else "disabled")
+        self._fix_enc_checkbox.configure(state="normal")
 
     def _show_error(self, msg):
         from tkinter import messagebox
