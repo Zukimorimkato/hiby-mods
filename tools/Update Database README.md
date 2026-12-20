@@ -17,7 +17,7 @@ python Update_Database.py
 
 No arguments required. The script auto-detects the SD card and starts immediately.
 
-If Pillow is installed, the script will prompt whether to embed and resize album art before building the database.
+If Pillow is installed, the script will prompt whether to embed and resize album art before building the database. It also asks whether to convert Latin-1 ID3 tags to Unicode (see [Umlauts / Accents Shown as Chinese Characters](#umlauts--accents-shown-as-chinese-characters)).
 
 ### SD Card Detection
 
@@ -53,6 +53,25 @@ When Pillow is installed, the script can embed and resize cover art directly int
 Art is resized using the Lanczos algorithm and saved as JPEG (quality 90) before embedding. RGBA/PNG images are composited onto a white background before conversion. Results are cached per directory, so albums with many tracks only resize once.
 
 Files for which art embed fails are counted and reported in the summary.
+
+---
+
+## Umlauts / Accents Shown as Chinese Characters
+
+**Symptom:** names like `Für Elise` or `Grönemeyer` look fine in the library, but the **Now Playing** page shows Chinese characters in place of `ü`, `ö`, `é` and so on.
+
+**Cause:** HiBy OS decodes ID3 text frames stored as ISO-8859-1 (Latin-1), and ID3v1 tags, with its GB18030 (Chinese) code page. The library browser reads names from the database, but the Now Playing page reads the tags straight from the file. A Latin-1 umlaut byte (e.g. `0xFC` = `ü`) plus the next letter then turns into one GB18030 character, so `Für` becomes `F` + a CJK character.
+
+**Fix:** the updater asks (default **Yes**; it's a checkbox in the GUI) whether to convert these tags. In MP3, MP2, WAV, AIFF and DSF files it rewrites every non-ASCII Latin-1 ID3 text frame (title, artist, album, comments, lyrics, …) as UTF-16, which the player decodes correctly:
+
+- ID3v2.3 files stay v2.3; ID3v2.4 files stay v2.4.
+- The ID3v1 tag is removed (it can't hold Unicode text). A file that has only an ID3v1 tag gets an ID3v2.3 tag.
+- Frames that are pure ASCII, or already UTF-16/UTF-8, are left alone.
+- The real encoding of each frame is detected: mislabelled UTF-8 and genuine GBK Chinese tags are converted correctly, and anything else is read as Windows-1252 (Western European).
+
+FLAC, Ogg, Opus, M4A, WMA and APE tags are always Unicode, so they are not affected.
+
+> **Note:** this changes your audio files' tags. Back up your music first if you are unsure.
 
 ---
 
@@ -250,6 +269,8 @@ Scanning SD card...
   1842 audio files, 12 playlists  [0.3s]
 Embedding album art (360×360)...
   Art embedded in 1821 files  [12.4s]
+Converting Latin-1 ID3 tags to Unicode...
+  Tags converted in 213 files  [1.9s]
 Reading tags...
   Tags read in 4.2s
 Writing database...
@@ -264,6 +285,7 @@ Writing database...
   Album artists:   91
   Playlists:       12
   Art embedded:  1821 files
+  Tags converted: 213 files
 ==================================================
 ```
 
